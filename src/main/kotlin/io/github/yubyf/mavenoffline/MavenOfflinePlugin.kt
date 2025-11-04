@@ -11,6 +11,8 @@ import org.gradle.api.artifacts.Configuration
 import org.gradle.api.artifacts.ConfigurationContainer
 import org.gradle.api.artifacts.ResolvedArtifact
 import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+import org.gradle.api.artifacts.repositories.PasswordCredentials
+import org.gradle.api.credentials.HttpHeaderCredentials
 import org.gradle.api.initialization.Settings
 import org.gradle.api.internal.GradleInternal
 import org.gradle.api.logging.Logger
@@ -160,7 +162,13 @@ abstract class MavenOfflinePlugin : Plugin<Project> {
                             Pattern.compile(it.toString()).matcher(repo.url.toString()).matches()
                         }.getOrDefault(false)
                     }.map { repo ->
-                        val credentials = repo.credentials
+                        val basic = runCatching { repo.getCredentials(PasswordCredentials::class.java) }.getOrNull()
+                        val header = runCatching { repo.getCredentials(HttpHeaderCredentials::class.java) }.getOrNull()
+                        val credentials = when {
+                            basic != null -> Credentials.Basic(basic.username, basic.password)
+                            header != null -> Credentials.Header(header.name, header.value)
+                            else -> Credentials.None
+                        }
                         Repository(
                             repo.name,
                             repo.url.toString().takeIf { it.endsWith("/") } ?: "${repo.url}/",

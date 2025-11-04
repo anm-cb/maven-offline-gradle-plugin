@@ -5,7 +5,6 @@ import io.github.yubyf.mavenoffline.utils.*
 import kotlinx.coroutines.*
 import org.gradle.api.DefaultTask
 import org.gradle.api.artifacts.ResolvedArtifact
-import org.gradle.api.artifacts.repositories.PasswordCredentials
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
@@ -58,14 +57,14 @@ abstract class MavenOfflineTask : DefaultTask() {
         val failedDependencies = mutableSetOf<String>()
         val depDeferreds = mutableSetOf<Deferred<*>>()
 
-        suspend fun File.verifyLocalFile(baseUrl: String, credentials: PasswordCredentials): Boolean {
+        suspend fun File.verifyLocalFile(baseUrl: String, credentials: Credentials): Boolean {
             if (exists()) {
                 PREF_LIB_CHECKSUM_SUFFIXES.mapNotNull { suffix ->
                     PREF_LIB_CHECKSUM_ALGORITHM_MAP[suffix]?.let { it to baseUrl + suffix }
                 }.fold(Pair("", "")) { acc, (algorithm, url) ->
                     if (acc.first.isNotEmpty() && acc.second.isNotEmpty()) return@fold acc
                     val checksum =
-                        url.runCatching { downloadString(credentials.username, credentials.password) }
+                        url.runCatching { downloadString(credentials) }
                             .getOrNull()
                     if (checksum != null) {
                         algorithm to checksum
@@ -114,7 +113,7 @@ abstract class MavenOfflineTask : DefaultTask() {
                         suspend fun File.downloadToCacheFrom(url: String, block: ((Throwable) -> Unit)): Boolean =
                             url.runCatching {
                                 File(cacheDir.get(), UUID.randomUUID().toString()).let { cache ->
-                                    downloadFile(cache, credentials.username, credentials.password)
+                                    downloadFile(cache, credentials)
                                     cacheFiles[this@downloadToCacheFrom] = cache
                                 }
                                 true
@@ -185,7 +184,7 @@ abstract class MavenOfflineTask : DefaultTask() {
                                         true
                                     } else {
                                         fileUrl.runCatching {
-                                            downloadFile(file, credentials.username, credentials.password)
+                                            downloadFile(file, credentials)
                                             true
                                         }.onFailure {
                                             file.takeIf { it.exists() }?.delete()
@@ -283,7 +282,7 @@ abstract class MavenOfflineTask : DefaultTask() {
 data class Repository(
     val name: String = "",
     val url: String,
-    val credentials: PasswordCredentials,
+    val credentials: Credentials,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)

@@ -1,5 +1,7 @@
 package io.github.yubyf.mavenoffline.utils
 
+import io.github.yubyf.mavenoffline.Credentials
+import okhttp3.Credentials as OkHttpCredentials
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -10,9 +12,8 @@ import kotlin.coroutines.resumeWithException
 
 @Throws(RemoteFileNotFoundException::class, RemoteFileDownloadException::class, IOException::class)
 internal suspend fun String.downloadString(
-    username: String? = null,
-    password: String? = null,
-): String? = downloadData(username, password) { body, length ->
+    credentials: Credentials,
+): String? = downloadData(credentials) { body, length ->
     ByteArrayOutputStream(length.toInt()).use {
         val result = it.write(body, length)
         if (result > 0) it.toString() else null
@@ -22,22 +23,34 @@ internal suspend fun String.downloadString(
 @Throws(RemoteFileNotFoundException::class, RemoteFileDownloadException::class, IOException::class)
 internal suspend fun String.downloadFile(
     target: File,
-    username: String? = null,
-    password: String? = null,
-) = downloadData(username, password) { body, length ->
+    credentials: Credentials,
+) = downloadData(credentials) { body, length ->
     target.parentFile.takeIf { !it.exists() }?.mkdirs()
     target.outputStream().use { it.write(body, length) } > 0
 }
 
 @Throws(RemoteFileNotFoundException::class, RemoteFileDownloadException::class, IOException::class)
 private suspend fun <T> String.downloadData(
-    username: String? = null,
-    password: String? = null,
+    creds: Credentials,
     block: suspend (InputStream, Long) -> T,
 ): T = withContext(Dispatchers.IO) {
     val request = Request.Builder().get().url(this@downloadData).apply {
-        if (!username.isNullOrBlank() && !password.isNullOrBlank()) {
-            addHeader("Authorization", Credentials.basic(username, password))
+        when (creds) {
+            is Credentials.Basic -> {
+                val username = creds.username
+                val password = creds.password
+                if (!username.isNullOrBlank() && !password.isNullOrBlank()) {
+                    addHeader("Authorization", OkHttpCredentials.basic(username, password))
+                }
+            }
+            is Credentials.Header -> {
+                val name = creds.name
+                val value = creds.value
+                if (!name.isNullOrBlank() && !value.isNullOrBlank()) {
+                    addHeader(name, value)
+                }
+            }
+            else -> {}
         }
     }.build()
     httpClient.newCall(request).execute().use { response ->
