@@ -28,8 +28,8 @@ val pomLicenseUrl: String by project
 val developerName: String by project
 val developerEmail: String by project
 
-val ossrhUsername: String = properties["ossrh.username"] as String
-val ossrhPassword: String = properties["ossrh.password"] as String
+val ossrhUsername = properties["ossrh.username"] as String?
+val ossrhPassword = properties["ossrh.password"] as String?
 
 group = mavenGroupId
 version = "$mavenVersion${if (snapshot.toBoolean()) "-SNAPSHOT" else ""}"

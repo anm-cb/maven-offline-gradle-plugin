@@ -74,29 +74,50 @@ abstract class MavenOfflinePlugin : Plugin<Project> {
 
     private fun Project.isRoot() = rootProject === this
 
-    private fun Project.resolveArtifacts(includeClasspath: Boolean): List<ResolvedArtifact> =
-        configurations.filterDependencyHandlers(includeClasspath)
-            .plus(if (isRoot()) buildscript.configurations.filterDependencyHandlers(includeClasspath) else emptyList())
-            .flatMap { configuration ->
-                configuration.runCatching {
-                    if (!isCanBeResolved) {
-                        configuration.isCanBeResolved = true
-                    }
-                    resolvedConfiguration.let {
-                        if (!it.hasError()) {
-                            it.resolvedArtifacts.asIterable()
-                        } else {
-                            val lenientConfiguration = it.lenientConfiguration
-                            logger.indentError(
-                                "Failed to resolve artifacts - ${lenientConfiguration.unresolvedModuleDependencies}"
-                            )
-                            lenientConfiguration.artifacts.asIterable()
-                        }
-                    }
-                }.onFailure {
-                    logger.indentError("Resolve artifacts error - ${it.message}")
-                }.getOrElse { emptyList() }
+    // TODO This is mostly ai-generated, but it seems to work for now
+    private fun Project.resolveArtifacts(includeClasspath: Boolean): List<ResolvedArtifact> {
+        // Create (or reuse) a dedicated resolvable configuration
+        val fetch = configurations.findByName("mavenOfflineFetch") ?: configurations.create("mavenOfflineFetch").apply {
+            isCanBeResolved = true
+            isCanBeConsumed = false
+        }
+
+        // Ensure it extends from the declarable scopes that exist in this project
+        val extendableNames = DEP_HANDLER_CONFIGURATION_NAMES
+        extendableNames.forEach { name ->
+            configurations.findByName(name)?.let { base ->
+                if (fetch.hierarchy.none { it.name == base.name }) {
+                    fetch.extendsFrom(base)
+                }
             }
+        }
+
+        val targets = mutableListOf(fetch as Configuration)
+
+        // Optionally include buildscript classpath (resolvable) if requested
+        if (includeClasspath) {
+            buildscript.configurations.findByName(DEP_CLASSPATH_CONFIGURATION)?.let { targets += it }
+        }
+
+        // Additionally, pick up already-resolvable classpaths (safe)
+        targets += configurations.matching { it.isCanBeResolved && it.name.endsWith("Classpath") }
+
+        return targets.distinct().flatMap { configuration ->
+            configuration.runCatching {
+                resolvedConfiguration.let { rc ->
+                    if (!rc.hasError()) {
+                        rc.resolvedArtifacts.asIterable()
+                    } else {
+                        val lenient = rc.lenientConfiguration
+                        logger.indentError("Failed to resolve artifacts - ${lenient.unresolvedModuleDependencies}")
+                        lenient.artifacts.asIterable()
+                    }
+                }
+            }.onFailure {
+                logger.indentError("Resolve artifacts error - ${it.message}")
+            }.getOrElse { emptyList() }
+        }
+    }
 
     private fun Project.createMavenOfflineExtension() =
         extensions.create("mavenOffline", MavenOfflineExtension::class.java)
