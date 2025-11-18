@@ -83,21 +83,19 @@ abstract class MavenOfflineTask : DefaultTask() {
             return false
         }
 
-        dependencies.forEach { (name, id, path, version, snapshotVersion, extension) ->
+        dependencies.forEach { (name, id, path, version, snapshotVersion, extension, classifier) ->
             depDeferreds.add(ioScope.async {
                 val snapshot = snapshotVersion != null
                 val metaPath = "$path$PREF_METADATA_NAME"
-                val basename =
-                    "$id-${
-                        snapshotVersion?.let {
-                            version.removeSuffix("-SNAPSHOT").plus("-").plus(it)
-                        } ?: version
-                    }"
-                val libMainFileNames = setOf(PREF_POM_EXTENSION, ".$extension").map { suffix ->
-                    "$basename$suffix"
-                }
+                val baseVersionPart = snapshotVersion?.let {
+                    version.removeSuffix("-SNAPSHOT").plus("-").plus(it)
+                } ?: version
+                val pomFileName = "$id-$baseVersionPart$PREF_POM_EXTENSION"
+                val classifierPart = classifier?.takeIf { it.isNotBlank() }?.let { "-$it" } ?: ""
+                val mainArtifactFileName = "$id-$baseVersionPart$classifierPart.$extension"
+                val libMainFileNames = listOf(pomFileName, mainArtifactFileName)
                 val libExtraFileNames = PREF_LIB_EXTRA_SUFFIXES.map { suffix ->
-                    "$basename$suffix"
+                    "$id-$baseVersionPart$suffix"
                 }
                 val dir = File(targetDir.get(), path)
                 offlineRepos.runCatching {
@@ -167,6 +165,67 @@ abstract class MavenOfflineTask : DefaultTask() {
                                 }
                                 logger.lifecycle("Main files of [$name] fetched successfully")
                                 downloadedDependencies.add(name)
+
+                                // Try to fetch KMP root metadata (POM/.module) if this looks like a variant
+                                fun looksLikeKmpVariant(aid: String): Boolean {
+                                    val platformSuffixes = listOf(
+                                        "-jvm", "-android", "-js", "-wasm", "-linux", "-mingw",
+                                        "-macos", "-ios", "-tvos", "-watchos"
+                                    )
+                                    return aid.contains('.') || platformSuffixes.any { aid.endsWith(it) || aid.contains("$it-") }
+                                }
+
+                                fun deriveRootId(aid: String): String {
+                                    val hyphenated = aid.replace('.', '-')
+                                    val platformSuffixes = listOf(
+                                        "-jvm", "-android", "-js", "-wasm", "-linux", "-mingw",
+                                        "-macos", "-ios", "-tvos", "-watchos"
+                                    )
+                                    return platformSuffixes.firstOrNull { hyphenated.endsWith(it) }?.let {
+                                        hyphenated.removeSuffix(it)
+                                    } ?: hyphenated
+                                }
+
+                                if (looksLikeKmpVariant(id)) {
+                                    val rootId = deriveRootId(id)
+                                    // groupPath = path without the trailing "$id/"
+                                    val groupPath = path.removeSuffix(id + File.separator)
+                                    val rootDir = File(targetDir.get(), groupPath + rootId + File.separator + version)
+                                    val attempted = mutableListOf<String>()
+                                    val metaDeferreds = mutableSetOf<Deferred<Boolean>>()
+                                    listOf(PREF_POM_EXTENSION, ".module").forEach { ext ->
+                                        val fname = "$rootId-$baseVersionPart$ext"
+                                        val fileUrl = "$url$groupPath$rootId/$version/$fname"
+                                        attempted.add(fileUrl)
+                                        metaDeferreds.add(ioScope.async {
+                                            File(rootDir, fname).run {
+                                                if (verifyLocalFile(fileUrl, credentials)) {
+                                                    true
+                                                } else {
+                                                    // Store in cache first like main files
+                                                    val ok = runCatching {
+                                                        File(cacheDir.get(), UUID.randomUUID().toString()).let { cache ->
+                                                            fileUrl.downloadFile(cache, credentials)
+                                                            parentFile.takeIf { !it.exists() }?.mkdirs()
+                                                            cache.copyTo(this, overwrite = true)
+                                                        }
+                                                        true
+                                                    }.onFailure { e ->
+                                                        if (e !is RemoteFileNotFoundException) logger.debug("Root metadata fetch failed: $fileUrl", e)
+                                                    }.getOrDefault(false)
+                                                    ok
+                                                }
+                                            }
+                                        })
+                                    }
+                                    // We don't require both, any success is fine
+                                    val anyOk = runBlocking { metaDeferreds.awaitAll().any { it } }
+                                    if (anyOk) {
+                                        logger.lifecycle("KMP root metadata for [$name] mirrored as [$rootId]")
+                                    } else {
+                                        logger.debug("No KMP root metadata available for [$name]; attempted: ${attempted.joinToString()}")
+                                    }
+                                }
                             }
                         }
                     }?.let { repo ->
@@ -213,25 +272,17 @@ abstract class MavenOfflineTask : DefaultTask() {
 
     private fun extractDependencies() = artifacts.runCatching {
         get().mapNotNull { artifact ->
-            val name = artifact.id.componentIdentifier.displayName
-            val pathSegments = name.split(":")
-            if (pathSegments.size < 3) {
-                logger.indentError("$name invalid.")
-                return@mapNotNull null
-            }
-            val groupId = pathSegments[0]
-            val artifactId = pathSegments[1]
-            val version = pathSegments[2]
-            val snapshotVersion = if (version.endsWith("-SNAPSHOT") && pathSegments.size > 3) {
-                pathSegments[3]
-            } else {
-                null
-            }
-            val path = groupId.replace(
-                ".",
-                File.separatorChar.toString()
-            ) + File.separatorChar + artifactId + File.separatorChar
-            Dependency(name, artifact.name, path, version, snapshotVersion, artifact.extension)
+            val display = artifact.id.componentIdentifier.displayName
+            val mvi = artifact.moduleVersion.id
+            val groupId = mvi.group
+            val artifactId = mvi.name
+            val version = mvi.version
+            // Preserve snapshot timestamp/build if present in displayName (Gradle includes it as 4th segment)
+            val pathSegments = display.split(":")
+            val snapshotVersion = if (version.endsWith("-SNAPSHOT") && pathSegments.size > 3) pathSegments[3] else null
+            val path = groupId.replace('.', File.separatorChar).toString() + File.separator + artifactId + File.separator
+            val name = "$groupId:$artifactId:$version"
+            Dependency(name, artifactId, path, version, snapshotVersion, artifact.extension, artifact.classifier)
         }.distinct()
     }.onFailure {
         logger.indentError("Failed to extract dependencies for project :$projectName\n\t${it.message}")
@@ -276,6 +327,7 @@ abstract class MavenOfflineTask : DefaultTask() {
         val version: String,
         val snapshotVersion: String? = null,
         val extension: String,
+        val classifier: String? = null,
     )
 }
 
